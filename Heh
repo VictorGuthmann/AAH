@@ -3,7 +3,7 @@
 -- Identidade visual: asset 122023538247971. Sem biblioteca externa.
 -- Whip e Phase Punch usam camera temporaria. Bajrang usa o comportamento original.
 -- Whitelist evita selecao; nao impede dano incidental de ataques em area.
-local VERSION="4.59.0-integrada"
+local VERSION="4.61.0-integrada"
 local C = {
     GamePass = 0, SpeedNormal = 16, SpeedMin = 16, SpeedMax = 24,
     MenuKey = Enum.KeyCode.T, Range = 80, Strength = 1,
@@ -4703,24 +4703,34 @@ do
     end
     function T.chooseTarget()
         local _,root=parts(me.Character)
-        if not root or not M or not M.Hitbox then return nil end
-        local best,bestDistance=nil,math.huge
+        if not root or not M or not M.Hitbox then T.searchReason="Personagem ou hitbox indisponivel." return nil end
+        local best,bestDistance=nil,math.huge local counts={} local seen=0
         for _,player in ipairs(P:GetPlayers()) do
-            local ch,humanoid,targetRoot,point=eligible(player,root.Position,S.range,"M1",nil,true)
-            if ch and humanoid and targetRoot and point and T.boxEligible(ch)
-                and not M.Ragdoll.IsRagdolled(ch) and not M.RagdollClient.IsCollapsed(ch)
-                and clearPath(root.Position,point) then
-                local distance=(point-root.Position).Magnitude
-                if distance<bestDistance then best=player bestDistance=distance end
+            if player~=me then
+                seen=seen+1
+                local ch,reason,targetRoot,point=eligible(player,root.Position,S.range,"M1",nil,true)
+                if not ch then UX.rejection(counts,reason)
+                elseif not T.boxEligible(ch) then UX.rejection(counts,"protegido ou hitbox invalida")
+                elseif M.Ragdoll.IsRagdolled(ch) or M.RagdollClient.IsCollapsed(ch) then UX.rejection(counts,"derrubado")
+                elseif not clearPath(root.Position,point) then UX.rejection(counts,"linha de visao bloqueada")
+                else
+                    local distance=(point-root.Position).Magnitude
+                    if distance<bestDistance then best=player bestDistance=distance end
+                end
             end
         end
+        T.searchReason=seen==0 and "Nenhum outro jogador encontrado." or "Filtros: "..UX.rejectionText(counts)
         return best
     end
     function T.start()
         if T.active then T.reason="Controle automatico ja esta ativo." return false end
-        if S.closed or not S.ready or not S.m1 or #S.patches>0 or (not T.autoTarget and not S.selected) then
-            T.reason="Ative M1 e escolha um alvo ou selecao automatica." return false
-        end
+        if S.closed then T.reason="Painel encerrado." return false end
+        if not S.ready then T.reason="Aguardando inicializacao dos modulos." return false end
+        if #S.patches>0 then T.reason="Desative Dash / M1 local antes de iniciar." return false end
+        if not S.m1 then T.reason="Ative a assistencia M1 na aba Mira." return false end
+        if S.abilityAvailable.M1~=true then T.reason="Adaptador M1 nao instalado: "..tostring(S.abilityReason.M1 or "modulo indisponivel") return false end
+        if not activeProfile() then T.reason="Personagem nao reconhecido; confira o perfil em Jogador." return false end
+        if not T.autoTarget and not S.selected then T.reason="Selecione um alvo em Mira ou use alvo automatico." return false end
         local target=not T.autoTarget and P:GetPlayerByUserId(S.selected) or nil
         if not me.Character or (not T.autoTarget and (not target or target==me or not target.Character)) then
             T.reason="Alvo ou personagem indisponivel." return false
@@ -4755,7 +4765,7 @@ do
             or S.selected~=T.targetId or not S.m1 or #S.patches>0 then return false end
         T.target=nextTarget T.targetCharacter=nextTarget and nextTarget.Character or nil
         T.targetId=nextTarget and nextTarget.UserId or nil S.selected=T.targetId
-        if not nextTarget then T.reason="Aguardando alvo elegivel no alcance." return false end
+        if not nextTarget then T.reason="Sem alvo. "..tostring(T.searchReason or "Verifique distancia e filtros.") return false end
         T.reason="Alvo automatico selecionado; resultado nao confirmado." return true
     end
     function T.moveFrame()
@@ -5253,14 +5263,22 @@ do
             local registry=adapters and adapters.registry local controller=adapters and adapters.abilities
             local busy=adapters and adapters.busy local controls=M and M.TacticsControls
             if type(registry)~="table" or type(controller)~="table" or type(busy)~="table" or type(controls)~="table" then T.stop("Dependencia nativa ausente.") return end
-            if me:GetAttribute("InGame")~=true or M.Character.IsGhost(me) or not M.Character.IsAlive(me)
-                or M.Ragdoll.IsIncapacitated(me.Character) then T.stop("Personagem local indisponivel.") return end
-            for _,name in ipairs({"IsStunned","IsSilenced","IsDashing","IsMovementLocked"}) do
-                if type(controls[name])~="function" or controls[name]()~=false then T.clearMovement() T.reason="Controles ocupados ou nao verificados." return end
-                if not valid() then return end
+            if not me:GetAttribute("InGame") then T.clearMovement() T.reason="Fora da partida: atributo InGame ausente ou falso." return end
+            if M.Character.IsGhost(me) or not M.Character.IsAlive(me) or M.Ragdoll.IsIncapacitated(me.Character) then
+                T.clearMovement() T.reason="Personagem incapacitado ou sem vida; aguardando recuperacao." return
             end
-            if type(busy.IsBusy)~="function" or type(busy.IsPrimaryLocked)~="function" or type(busy.PrimaryCapture)~="function"
-                or busy.IsBusy()~=false or busy.IsPrimaryLocked()~=false or busy.PrimaryCapture()~=nil then T.clearMovement() T.reason="Entrada primaria ocupada ou nao verificada." return end
+            for _,name in ipairs({"IsStunned","IsSilenced","IsDashing","IsMovementLocked"}) do
+                if type(controls[name])~="function" then T.clearMovement() T.reason="Controle nativo ausente: "..name return end
+                local state=controls[name]()
+                if not valid() then return end
+                if state~=false then T.clearMovement() T.reason="Controle nativo "..name..": "..tostring(state) return end
+            end
+            if type(busy.IsBusy)~="function" or type(busy.IsPrimaryLocked)~="function" or type(busy.PrimaryCapture)~="function" then
+                T.clearMovement() T.reason="Estado de habilidade indisponivel." return
+            end
+            if busy.IsBusy()~=false then T.clearMovement() T.reason="Habilidade nativa ocupada; aguardando." return end
+            if not valid() then return end
+            if busy.PrimaryCapture()~=nil then T.clearMovement() T.reason="Entrada primaria capturada pelo jogo; aguardando." return end
             if not valid() then return end
             if type(registry.GetMoveset)~="function" or type(registry.GetAbilityById)~="function"
                 or type(controller.GetCooldown)~="function" or type(controller.Activate)~="function" then T.stop("API de M1 indisponivel.") return end
@@ -5347,13 +5365,20 @@ do
                 return
             end
             T.clearMovement()
+            -- O bloqueio primario impede M1, mas nao deve impedir aproximacao,
+            -- recuo ou tentativas de habilidades que nao usam essa entrada.
+            if busy.IsPrimaryLocked()~=false then T.reason="M1 bloqueado pelo jogo; aguardando." return end
+            if not valid() then return end
             local cooldown,total=controller.GetCooldown(id)
             if not valid() then return end
             if not finite(cooldown) or cooldown<0 or not finite(total) or total<=0 or cooldown>0 then T.reason="Recarga local ou dado indisponivel." return end
-            if not UX.M1.fits(ability,root,point,targetCh,root.CFrame,data) then T.reason="Fora da geometria M1 local." return end
+            -- A assistencia M1 vira o corpo depois de chamar Activate. Testar a
+            -- orientacao antiga aqui impedia atacar alvos proximos fora da frente.
+            local facing=direction.Magnitude>.001 and CFrame.lookAt(root.Position,root.Position+direction) or root.CFrame
+            if not UX.M1.fits(ability,root,point,targetCh,facing,data) then T.reason="Fora da geometria M1 mesmo orientando ao alvo." return end
             if type(M.Hitbox.QueryFront)~="function" then T.reason="Consulta nativa M1 indisponivel." return end
             if UX.M1.search then T.reason="Busca M1 anterior ainda em andamento." return end
-            local candidate=M.Hitbox.QueryFront(root.CFrame,data.reach,Vector3.new(data.width,data.height,0),M.Combat.Allies(me.Character),true,data.offset)
+            local candidate=M.Hitbox.QueryFront(facing,data.reach,Vector3.new(data.width,data.height,0),M.Combat.Allies(me.Character),true,data.offset)
             if candidate~=targetCh then T.reason="Alvo manual nao e o selecionado pela consulta nativa." return end
             if not valid() then return end
             local finalTarget=eligible(T.target,root.Position,S.range,"M1",cfg)
@@ -5364,8 +5389,14 @@ do
             if valid() then T.reason="M1 solicitado ao controle nativo; resultado nao confirmado." end
         end)
         T.busy=false
-        if not ok then T.stop("Erro no treino; assistencia interrompida.") S.lastError=tostring(err) end
+        if not ok then T.stop("Erro no treino: "..tostring(err):sub(1,180)) S.lastError=tostring(err) end
     end
+    function T.startAutomatic()
+        if T.active then T.reason="Controle automatico ja esta ativo." return false end
+        if not T.setAutoTarget(true) then return false end
+        return T.start()
+    end
+    A.StartAutoCombat=T.startAutomatic
     A.StartTraining=T.start A.SetTrainingHealthStrategy=T.setHealthStrategy A.SetTrainingOpponentObservation=T.setObserveOpponent A.SetTrainingAutoTarget=T.setAutoTarget A.StopTraining=function() T.stop("Parada manual.") end
     A.AutoM1Status=function() return {active=T.active,reason=T.reason,autoTarget=T.autoTarget,targetId=T.targetId,healthStrategy=T.healthStrategy,retreating=T.retreating==true,observeOpponent=T.observeOpponent,scope="Acompanhamento e M1 automaticos; sem confirmacao de dano"} end
 end
@@ -6344,7 +6375,11 @@ local function liveDiagnosticText()
         "Motivo: "..tostring(e.reason or "-"):sub(1,95),
         "Busca "..tostring(acquisition.kind or "local")..": "..tostring(acquisition.state or "nao observada").." / "..tostring(acquisition.reason or "sem motivo"),
         "Ultima selecao durante busca: "..tostring(acquisition.lastFilterReason or "nao observada"),
-        "Combatente: "..tactics.mode.." / sugestao: "..tostring(tactics.last.action or "nao observada").." / controle automatico: indisponivel",
+        "Combatente: "..tactics.mode.." / sugestao: "..tostring(tactics.last.action or "nao observada"),
+        "Treino automatico: "..tostring(UX.Training.active).." / "..tostring(UX.Training.reason),
+        "Alvo automatico: "..tostring(UX.Training.autoTarget).." / selecionado: "..tostring(not S.presentation and UX.Training.targetId or "oculto ou nenhum"),
+        "Preparacao: ready="..tostring(S.ready).." / m1="..tostring(S.m1).." / perfil="..tostring(activeProfile()).." / M1 instalado="..tostring(S.abilityAvailable.M1).." / alteracoes locais="..tostring(#S.patches),
+        "Ultimo erro: "..tostring(S.lastError or "nenhum"),
         "Controles locais: atordoado="..tostring(controlState.stunned or (controlState.stunned==false and "nao") or "nao observado").." / silenciado="..tostring(controlState.silenced or (controlState.silenced==false and "nao") or "nao observado").." / movimento bloqueado="..tostring(controlState.movementLocked or (controlState.movementLocked==false and "nao") or "nao observado").." / dash bloqueado="..tostring(controlState.dashLocked or (controlState.dashLocked==false and "nao") or "nao observado").." / em dash="..tostring(controlState.dashing or (controlState.dashing==false and "nao") or "nao observado"),
         "Recargas locais: "..#cooldownRows.." slots listados / dash="..tostring(dashState.state or "nao observado").." / servidor nao confirmado",
         "Estado de habilidade: ocupado="..tostring(abilityState.busy).." / primario bloqueado="..tostring(abilityState.primaryLocked).." / primario capturado="..tostring(abilityState.primaryCaptured),
@@ -7821,8 +7856,12 @@ local function buildUI()
         local selected=key ui.autoComboButtons[key]=button(training,"",function() S.features[selected]=not S.features[selected] scheduleSave() refresh() end)
     end
     label(training,"Ative M1 e escolha alvo manual ou automatico. A selecao automatica respeita filtros e distancia.",68)
-    pair(training,"INICIAR TREINO M1","PARAR TREINO",function() UX.Training.start() refresh() end,function() UX.Training.stop("Parada manual.") refresh() end)
+    button(training,"INICIAR AUTO: ALVO MAIS PROXIMO",function() UX.Training.startAutomatic() refresh() end)
+    pair(training,"INICIAR ALVO MANUAL","PARAR TREINO",function()
+        if UX.Training.setAutoTarget(false) then UX.Training.start() end refresh()
+    end,function() UX.Training.stop("Parada manual.") refresh() end)
     ui.trainingStatus=label(training,"DESLIGADO",52)
+    button(training,"COPIAR DIAGNOSTICO",function() A.CopyDiagnostics() end)
     label(training,"Aproxima, pode pular ou usar dash frontal e tenta M1. Algumas habilidades usam geometria local; demais habilidades e esquiva estao pendentes.",82)
     local assist=card(pages.MIRA,"ASSISTENCIA DO PERFIL ATIVO") ui.aimStatus=label(assist,"",32)
     ui.aim=button(assist,"",function() S.aim=not S.aim stop() refresh() end)
